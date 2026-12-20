@@ -92,11 +92,19 @@ public class GCPBackuperFreshenTest {
     }
 
     @Test
-    public void staleObjectNeedsUploadAndIsNotRefreshed() throws Exception {
-        final Blob stale = blob(null, (long) CHECK_INPUT.length(), "AAAAAA==");
-        when(storage.get(any(BlobId.class))).thenReturn(stale);
+    public void objectWithOtherContentIsAConflictAndIsLeftAlone() throws Exception {
+        final Blob other = blob(null, (long) CHECK_INPUT.length(), "AAAAAA==");
+        when(storage.get(any(BlobId.class))).thenReturn(other);
 
-        assertEquals(backuper().freshenRemoteObject(entry("abc"), reference()), FreshenResult.UPLOAD_REQUIRED);
+        assertEquals(backuper().freshenRemoteObject(entry("abc"), reference()), FreshenResult.CONFLICT);
+        verify(storage, never()).copy(any(Storage.CopyRequest.class));
+    }
+
+    @Test
+    public void objectWithOtherStampedHashIsAConflict() throws Exception {
+        when(storage.get(any(BlobId.class))).thenReturn(blob(hashMetadata("old"), null, null));
+
+        assertEquals(backuper().freshenRemoteObject(entry("abc"), reference()), FreshenResult.CONFLICT);
         verify(storage, never()).copy(any(Storage.CopyRequest.class));
     }
 

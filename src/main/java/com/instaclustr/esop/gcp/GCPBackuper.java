@@ -82,13 +82,14 @@ public class GCPBackuper extends Backuper {
 
             // An object key is derived from the SSTable's generation and Digest.crc32, so a
             // rewritten SSTable can map onto a key already in the bucket while holding
-            // different bytes (seen after a node's SSTables were rewritten with the same
-            // generation as a much older upload). Reusing such an object leaves the backup
-            // permanently out of step with its manifest, so compare content before reusing.
+            // different bytes (seen after a table was compacted to nothing and a restart
+            // numbered its SSTables from 1 again). Reusing such an object leaves the backup
+            // permanently out of step with its manifest, and overwriting it would change what
+            // earlier snapshots restore, so report the conflict and let the caller pick another key.
             if (!remoteMatchesLocal(manifestEntry, blob)) {
-                logger.warn("Remote object {} does not match local file {}, uploading it again",
+                logger.warn("Remote object {} does not match local file {}, it will be kept and the file stored under another key",
                             object.canonicalPath, manifestEntry.localFile);
-                return FreshenResult.UPLOAD_REQUIRED;
+                return FreshenResult.CONFLICT;
             }
 
             if (!request.skipRefreshing) {

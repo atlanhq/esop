@@ -21,6 +21,7 @@ import com.instaclustr.esop.impl.AbstractTracker;
 import com.instaclustr.esop.impl.ManifestEntry;
 import com.instaclustr.esop.impl.RemoteObjectReference;
 import com.instaclustr.esop.impl.backup.BackupModules.UploadingFinisher;
+import com.instaclustr.esop.impl.backup.Backuper.FreshenResult;
 import com.instaclustr.esop.impl.backup.UploadTracker.UploadSession;
 import com.instaclustr.esop.impl.backup.UploadTracker.UploadUnit;
 import com.instaclustr.esop.impl.hash.HashSpec;
@@ -35,6 +36,7 @@ import software.amazon.awssdk.awscore.exception.AwsErrorDetails;
 import software.amazon.awssdk.services.s3.model.S3Exception;
 
 import static com.instaclustr.esop.impl.ManifestEntry.Type.MANIFEST_FILE;
+import static com.instaclustr.esop.impl.backup.Backuper.FreshenResult.CONFLICT;
 import static com.instaclustr.esop.impl.backup.Backuper.FreshenResult.FRESHENED;
 import static com.instaclustr.esop.impl.retry.RetrierFactory.getRetrier;
 import static java.lang.String.format;
@@ -110,30 +112,67 @@ public class UploadTracker extends AbstractTracker<UploadUnit, UploadSession, Ba
             }
         }
 
+        private FreshenResult freshen(final RemoteObjectReference ref) throws Exception {
+            final Callable<FreshenResult> condition = () -> {
+                try {
+                    return backuper.freshenRemoteObject(manifestEntry, ref);
+                } catch (final Exception ex) {
+                    throw new RetriableException("Failed to refresh remote object" + ref.objectKey, ex);
+                }
+            };
+
+            return getRetrier(backuper.request.retry).submit(condition);
+        }
+
+        private String snapshotLogPrefix() {
+            return snapshotTag != null ? "Snapshot " + snapshotTag + " - " : "";
+        }
+
         @Override
         public Void call() {
             try {
                 state = State.RUNNING;
 
-                final RemoteObjectReference ref = getRemoteObjectReference(manifestEntry.objectKey);
+                RemoteObjectReference ref = getRemoteObjectReference(manifestEntry.objectKey);
 
-                // try to refresh object / decide if it is required to upload it
-                Callable<Boolean> condition = () -> {
-                    try {
-                        return backuper.freshenRemoteObject(manifestEntry, ref) == FRESHENED;
-                    } catch (final Exception ex) {
-                        throw new RetriableException("Failed to refresh remote object" + ref.objectKey, ex);
+                if (manifestEntry.type != MANIFEST_FILE) {
+                    // try to refresh object / decide if it is required to upload it
+                    FreshenResult result = freshen(ref);
+
+                    if (result == CONFLICT) {
+                        // The key is taken by an object with different content. Leave it for the
+                        // snapshots that point at it and store this file under a key of its own;
+                        // the manifest is written after the uploads, so it records the new key.
+                        final Path conflictFreeKey = Backuper.conflictFreeObjectKey(manifestEntry);
+
+                        logger.warn("{}object {} holds different content from {}, storing the file under {}",
+                                    snapshotLogPrefix(),
+                                    ref.canonicalPath,
+                                    manifestEntry.localFile,
+                                    conflictFreeKey);
+
+                        manifestEntry.objectKey = conflictFreeKey;
+                        ref = getRemoteObjectReference(conflictFreeKey);
+                        result = freshen(ref);
+
+                        if (result == CONFLICT) {
+                            throw new IllegalStateException(format("Object %s also holds different content from %s",
+                                                                   ref.canonicalPath,
+                                                                   manifestEntry.localFile));
+                        }
                     }
-                };
 
-                if (manifestEntry.type != MANIFEST_FILE && getRetrier(backuper.request.retry).submit(condition)) {
-                    logger.info("{}skipping the upload of alredy uploaded file {}",
-                                snapshotTag != null ? "Snapshot " + snapshotTag + " - " : "",
-                                ref.canonicalPath);
+                    if (result == FRESHENED) {
+                        logger.info("{}skipping the upload of alredy uploaded file {}",
+                                    snapshotLogPrefix(),
+                                    ref.canonicalPath);
 
-                    state = State.FINISHED;
-                    return null;
+                        state = State.FINISHED;
+                        return null;
+                    }
                 }
+
+                final RemoteObjectReference uploadRef = ref;
 
                 // do the upload
                 getRetrier(backuper.request.retry).submit(() -> {
@@ -146,9 +185,9 @@ public class UploadTracker extends AbstractTracker<UploadUnit, UploadSession, Ba
                                             DataSize.bytesToHumanReadable(manifestEntry.size)));
                         // never encrypt manifest
                         if (manifestEntry.type == MANIFEST_FILE) {
-                            backuper.uploadFile(manifestEntry, rateLimitedStream, ref);
+                            backuper.uploadFile(manifestEntry, rateLimitedStream, uploadRef);
                         } else {
-                            backuper.uploadEncryptedFile(manifestEntry, rateLimitedStream, ref);
+                            backuper.uploadEncryptedFile(manifestEntry, rateLimitedStream, uploadRef);
                         }
                     } catch (final Exception ex) {
                         throw new RetriableException(String.format("Retrying upload of %s", manifestEntry.objectKey), ex);
